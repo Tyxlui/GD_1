@@ -4,23 +4,21 @@ using System.IO;
 using System.Text;
 using UnityEngine;
 
-/// Прототип «Пентамино». Ничего вешать на сцену не нужно:
-/// объект создаётся автоматически при запуске (достаточно пустой сцены).
-///
 /// Два цикла:
-///   верхний  — Уровень (4+ задач) -> Уровень 2 -> GAME OVER
+///   верхний  — 12 уровней по 4 задачи -> GAME OVER
 ///   основной — Задача: выдача фигур -> решение жестами -> верно/неверно -> следующая
 public class PentoGame : MonoBehaviour
 {
     // ================= НАСТРОЙКИ БАЛАНСА =================
-    public float taskTimeLimit = 30f;     // максимум времени на задачу, сек
-    public int stepK = 2;                 // N(L) = min(12, 2 + floor((L-1)/K))
+    public float taskTimeLimit = 40f;     // это базовое время для решения
+    public float extraTimePerPiece = 7f;  // дополнительное время за каждую фигуру сверх двух
+    public int stepK = 4;                 // каждые 4 задачи добавляется одна фигура, максимум 12
     public int pointsPerPiece = 50;       // очки за фигуру
     public float bonusPerSecond = 5f;     // бонус за каждую оставшуюся секунду
-    public float okFeedbackTime = 1.4f;   // сколько показываем «ВЕРНО»
-    public float failFeedbackTime = 3.2f; // сколько показываем «НЕВЕРНО» + правильное решение
+    public float okFeedbackTime = 1.4f;   // время показа экрана ВЕРНО
+    public float failFeedbackTime = 3.2f; // время показа экрана ВЕРНО + правильное решение
     // вероятность, что фигура выдана уже в «правильной» ориентации:
-    // p = clamp(0.8 - 0.12*(L-1), 0.1, 0.8), где L — номер основной задачи (см. StartTask)
+    // p = clamp(0.8 - 0.12*(L-1), 0.1, 0.8), где L — номер основной задачи
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Boot() { new GameObject("PentoGame").AddComponent<PentoGame>(); }
@@ -54,7 +52,6 @@ public class PentoGame : MonoBehaviour
         new Vector2Int(1,1), new Vector2Int(-1,1), new Vector2Int(1,-1), new Vector2Int(-1,-1)
     };
 
-    // ================= СОСТОЯНИЕ =================
     State state = State.Menu;
     Cmd cmd = Cmd.None;
     Camera cam;
@@ -63,10 +60,15 @@ public class PentoGame : MonoBehaviour
     LevelCfg[] levels;
 
     int levelIdx, taskIdx, mainCounter, score, pents;
-    float taskStart, stateTimer, timeLeft;
+    int walletPents, bestScore, unlockedLevel = 1;
+    const string WalletKey = "Pento_WalletPents";
+    const string BestScoreKey = "Pento_BestScore";
+    const string UnlockedLevelKey = "Pento_UnlockedLevel";
+    float taskStart, stateTimer, timeLeft, currentTaskTimeLimit;
     int taps, drags;
     string feedbackTitle = "", feedbackSub = "";
     bool feedbackOk;
+    bool trainingMode;
     List<TaskLog> log = new List<TaskLog>();
 
     // текущая задача
@@ -82,12 +84,14 @@ public class PentoGame : MonoBehaviour
     Piece grabbed;
     bool dragging;
     Vector2 downPx;
+    Vector3 dragOffset;
 
-    // ================= СТАРТ =================
+    // СТАРТ
     void Awake()
     {
         Application.targetFrameRate = 60;
         Screen.orientation = ScreenOrientation.Portrait;
+        LoadProgress();
 
         var tex = new Texture2D(1, 1);
         tex.SetPixel(0, 0, Color.white);
@@ -106,25 +110,27 @@ public class PentoGame : MonoBehaviour
         cam.transform.position = new Vector3(0, 0, -10);
         cam.transform.rotation = Quaternion.identity;
 
-        levels = new[]
+        // 12 уровней по 4 задачи. На каждом следующем уровне пул фигур расширяется.
+        // Число фигур растёт постепенно: от 2 на первом уровне до 12 на последующих.
+        levels = new LevelCfg[12];
+        for (int i = 0; i < levels.Length; i++)
         {
-            // Уровень 1: простые фигуры, светлая «проволочная» визуализация. 2 обучающие + 2 обычные задачи
-            new LevelCfg
+            int poolSize = Mathf.Min(12, 3 + i);
+            int[] pool = new int[poolSize];
+            for (int j = 0; j < poolSize; j++) pool[j] = j;
+
+            bool dark = (i % 2) == 1;
+            levels[i] = new LevelCfg
             {
                 tasks = 4,
-                pool = new[] { 1, 2, 3, 4, 5, 6, 7, 9 }, // I L N P T U V X
-                style = new Style { bg = new Color(.93f, .93f, .93f), board = new Color(.78f, .78f, .78f),
-                                    text = new Color(.1f, .1f, .1f), sat = .5f, val = .9f, fill = .86f }
-            },
-            // Уровень 2: все 12 фигур (добавляются F W Y Z), тёмная палитра, больше фигур
-            new LevelCfg
-            {
-                tasks = 5,
-                pool = new[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 },
-                style = new Style { bg = new Color(.07f, .09f, .18f), board = new Color(.20f, .24f, .40f),
-                                    text = Color.white, sat = .9f, val = 1f, fill = .94f }
-            }
-        };
+                pool = pool,
+                style = dark
+                    ? new Style { bg = new Color(.07f, .09f, .18f), board = new Color(.20f, .24f, .40f),
+                                  text = Color.white, sat = .9f, val = 1f, fill = .94f }
+                    : new Style { bg = new Color(.93f, .93f, .93f), board = new Color(.78f, .78f, .78f),
+                                  text = new Color(.1f, .1f, .1f), sat = .65f, val = .9f, fill = .86f }
+            };
+        }
 
         ApplyCameraLayout();
         cam.backgroundColor = levels[0].style.bg;
@@ -139,19 +145,69 @@ public class PentoGame : MonoBehaviour
         worldW = worldH * aspect;
     }
 
-    // ================= ЦИКЛЫ =================
+    // ================= СОХРАНЕНИЕ ПРОГРЕССА =================
+    void LoadProgress()
+    {
+        walletPents = PlayerPrefs.GetInt(WalletKey, 0);
+        bestScore = PlayerPrefs.GetInt(BestScoreKey, 0);
+        unlockedLevel = Mathf.Max(1, PlayerPrefs.GetInt(UnlockedLevelKey, 1));
+    }
+
+    void SaveProgress()
+    {
+        PlayerPrefs.SetInt(WalletKey, walletPents);
+        PlayerPrefs.SetInt(BestScoreKey, bestScore);
+        PlayerPrefs.SetInt(UnlockedLevelKey, unlockedLevel);
+        PlayerPrefs.Save();
+    }
+
+    // циклы
     void StartGame()
     {
+        trainingMode = false;
         levelIdx = 0; taskIdx = 0; mainCounter = 0; score = 0; pents = 0;
         log.Clear();
         StartTask();
     }
 
-    /// Генерация и запуск одной задачи (основной цикл).
+    // обучение
+    void StartTraining()
+    {
+        trainingMode = true;
+        levelIdx = 0; taskIdx = 0; mainCounter = 0; score = 0; pents = 0;
+        log.Clear();
+        StartTask();
+    }
+
+    // выход в главное меню из любого игрового состояния.
+    void ReturnToMenu()
+    {
+        grabbed = null;
+        dragging = false;
+        HideGhost();
+        if (taskRoot) Destroy(taskRoot);
+        taskRoot = null;
+        pieces = null;
+        board = null;
+        occ = null;
+        state = State.Menu;
+        trainingMode = false;
+    }
+
+    void ExitGame()
+    {
+        SaveProgress();
+        Application.Quit();
+#if UNITY_EDITOR
+        UnityEditor.EditorApplication.isPlaying = false;
+#endif
+    }
+
+    /// основной цикл
     void StartTask()
     {
         var cfg = levels[levelIdx];
-        bool tutorial = levelIdx == 0 && taskIdx < 2;
+        bool tutorial = trainingMode && levelIdx == 0 && taskIdx < 2;
         List<int> defs;
         float pCorrect;
 
@@ -193,7 +249,7 @@ public class PentoGame : MonoBehaviour
         board = gen.board;
         occ = new Dictionary<Vector2Int, Piece>();
 
-        // --- раскладка экрана ---
+        // раскладка экрана
         ApplyCameraLayout();
         var style = cfg.style;
         cam.backgroundColor = style.bg;
@@ -214,7 +270,7 @@ public class PentoGame : MonoBehaviour
         float slotW = W / cols, slotH = (trayH - 0.4f) / rows;
         tcs = Mathf.Min(cs, slotW / 5.3f, slotH / 5.3f);
 
-        // --- объекты ---
+        // объекты
         if (taskRoot) Destroy(taskRoot);
         taskRoot = new GameObject("Task");
 
@@ -224,7 +280,7 @@ public class PentoGame : MonoBehaviour
         ghost = new List<SpriteRenderer>();
         for (int i = 0; i < 5; i++)
         {
-            var g = Quad(taskRoot.transform, Vector3.zero, cs * style.fill, Color.white, 5);
+            var g = Quad(taskRoot.transform, Vector3.zero, cs * style.fill, Color.white, 30);
             g.gameObject.SetActive(false);
             ghost.Add(g);
         }
@@ -250,18 +306,29 @@ public class PentoGame : MonoBehaviour
 
         grabbed = null; dragging = false;
         taps = 0; drags = 0;
-        taskStart = Time.time;
-        timeLeft = taskTimeLimit;
+        // время растёт вместе с количеством фигур. БОльше элементов — больше времени на сборку.
+        currentTaskTimeLimit = trainingMode
+            ? taskTimeLimit
+            : taskTimeLimit + Mathf.Max(0, pieces.Count - 2) * extraTimePerPiece;
+        
+        // для задач с 8–12 фигурами удваиваем лимит времени.
+        if (!trainingMode && pieces.Count >= 8)
+            currentTaskTimeLimit *= 2f;
+taskStart = Time.time;
+        timeLeft = currentTaskTimeLimit;
         state = State.Playing;
     }
 
     void Win()
     {
-        float t = Mathf.Min(taskTimeLimit, Time.time - taskStart);
-        int bonus = Mathf.RoundToInt(Mathf.Max(0f, taskTimeLimit - t) * bonusPerSecond);
+        float t = Mathf.Min(currentTaskTimeLimit, Time.time - taskStart);
+        int bonus = Mathf.RoundToInt(Mathf.Max(0f, currentTaskTimeLimit - t) * bonusPerSecond);
         int gained = pointsPerPiece * pieces.Count + bonus;
         score += gained;
         pents += pieces.Count;
+        if (!trainingMode) walletPents += pieces.Count;
+        if (score > bestScore) bestScore = score;
+        SaveProgress();
         log.Add(new TaskLog { level = levelIdx + 1, task = taskIdx + 1, pieces = pieces.Count, time = t,
                               result = "solved", taps = taps, drags = drags });
         feedbackOk = true;
@@ -274,7 +341,7 @@ public class PentoGame : MonoBehaviour
     void Fail(string reason, string result)
     {
         grabbed = null; dragging = false; HideGhost();
-        float t = Mathf.Min(taskTimeLimit, Time.time - taskStart);
+        float t = Mathf.Min(currentTaskTimeLimit, Time.time - taskStart);
         log.Add(new TaskLog { level = levelIdx + 1, task = taskIdx + 1, pieces = pieces.Count, time = t,
                               result = result, taps = taps, drags = drags });
         ShowSolution();
@@ -288,16 +355,28 @@ public class PentoGame : MonoBehaviour
     void AfterFeedback()
     {
         taskIdx++;
+        if (trainingMode && taskIdx >= 2)
+        {
+            ReturnToMenu();
+            return;
+        }
         if (taskIdx >= levels[levelIdx].tasks)
         {
             if (levelIdx + 1 >= levels.Length) EndGame();
-            else state = State.LevelDone;
+            else
+            {
+                unlockedLevel = Mathf.Max(unlockedLevel, levelIdx + 2);
+                SaveProgress();
+                state = State.LevelDone;
+            }
         }
         else StartTask();
     }
 
     void EndGame()
     {
+        if (score > bestScore) bestScore = score;
+        SaveProgress();
         SaveLog();
         if (taskRoot) Destroy(taskRoot);
         pieces = null;
@@ -340,10 +419,22 @@ public class PentoGame : MonoBehaviour
 
     void UpdatePlaying()
     {
-        timeLeft = taskTimeLimit - (Time.time - taskStart);
+        timeLeft = currentTaskTimeLimit - (Time.time - taskStart);
         if (timeLeft <= 0f) { timeLeft = 0f; Fail("Время вышло.", "timeout"); return; }
 
         Vector3 wp = ScreenToWorld(PointerInput.Pos);
+
+        // дополнительное управление поворотом: R / пробел / правая кнопка мыши.
+        // на телефоне по-прежнему можно просто нажать на фигуру.
+        if (PointerInput.Rotate)
+        {
+            Piece rotateTarget = grabbed != null ? grabbed : HitTest(wp);
+            if (rotateTarget != null)
+            {
+                taps++;
+                RotateTap(rotateTarget);
+            }
+        }
 
         if (PointerInput.Down && grabbed == null)
         {
@@ -358,7 +449,7 @@ public class PentoGame : MonoBehaviour
             if (!dragging && (PointerInput.Pos - downPx).magnitude > Screen.width * 0.025f) BeginDrag(grabbed);
             if (dragging)
             {
-                grabbed.targetPos = wp + Vector3.up * (cs * 1.3f); // фигура чуть выше пальца, чтобы её было видно
+                grabbed.targetPos = wp + dragOffset; // сохраняем точку захвата, чтобы фигура не прыгала
                 UpdateGhost(grabbed);
             }
         }
@@ -369,6 +460,9 @@ public class PentoGame : MonoBehaviour
     void BeginDrag(Piece p)
     {
         dragging = true;
+        // сохраняем смещение от точки касания до центра фигуры.
+        // небольшой подъём помогает видеть фигуру под пальцем на Android.
+        dragOffset = p.t.position - ScreenToWorld(downPx) + Vector3.up * (cs * 0.65f);
         if (p.placed) Unplace(p);
         p.targetScale = cs;
         SetOrder(p, 50);
@@ -421,7 +515,11 @@ public class PentoGame : MonoBehaviour
     void CheckWin()
     {
         foreach (var p in pieces) if (!p.placed) return;
-        Win(); // площадь фигур == площади поля, значит поле заполнено без пересечений
+
+        // дополнительная проверка: заняты все клетки поля и нет лишних клеток.
+        if (occ.Count != board.Count) return;
+        foreach (var cell in board) if (!occ.ContainsKey(cell)) return;
+        Win();
     }
 
     Piece HitTest(Vector3 wp)
@@ -444,13 +542,14 @@ public class PentoGame : MonoBehaviour
     {
         var a = CenterToAnchor(p, p.targetPos);
         bool ok = Fits(p, a);
+        Color previewColor = ok
+            ? new Color(0.15f, 0.85f, 0.30f, 0.58f)
+            : new Color(0.95f, 0.15f, 0.15f, 0.48f);
         for (int i = 0; i < ghost.Count; i++)
         {
-            ghost[i].gameObject.SetActive(ok);
-            if (!ok) continue;
+            ghost[i].gameObject.SetActive(true);
             ghost[i].transform.position = CellCenter(a + p.cells[i]);
-            var col = p.quads[0].color; col.a = 0.55f;
-            ghost[i].color = col;
+            ghost[i].color = previewColor;
         }
     }
 
@@ -524,7 +623,7 @@ public class PentoGame : MonoBehaviour
         }
     }
 
-    // ================= ГЕОМЕТРИЯ =================
+    // геометрия
     Vector3 CellCenter(Vector2Int c)
     {
         return new Vector3(boardOrigin.x + (c.x + 0.5f) * cs, boardOrigin.y + (c.y + 0.5f) * cs, 0f);
@@ -559,7 +658,7 @@ public class PentoGame : MonoBehaviour
         return sr;
     }
 
-    // ================= ЛОГ ВРЕМЕНИ =================
+    // время
     static string F(float v) { return v.ToString("0.0", CultureInfo.InvariantCulture); }
 
     static string ResultRu(string r)
@@ -588,7 +687,7 @@ public class PentoGame : MonoBehaviour
         catch (System.Exception e) { Debug.LogWarning("Log save failed: " + e.Message); }
     }
 
-    // ================= ИНТЕРФЕЙС (OnGUI — без настройки Canvas) =================
+    // интерфейс
     GUIStyle sLabel, sBtn;
 
     void EnsureStyles()
@@ -598,7 +697,6 @@ public class PentoGame : MonoBehaviour
         sBtn = new GUIStyle(GUI.skin.button);
         try
         {
-            // системный шрифт, чтобы гарантированно были кириллические буквы
             var f = Font.CreateDynamicFontFromOSFont(new[] { "Roboto", "Arial", "Helvetica", "Noto Sans" }, 32);
             if (f != null) { sLabel.font = f; sBtn.font = f; }
         }
@@ -639,31 +737,42 @@ public class PentoGame : MonoBehaviour
         switch (state)
         {
             case State.Menu:
-                Txt(new Rect(0, H * 0.22f, W, 12 * u), "ПЕНТАМИНО", 9 * u, st.text, TextAnchor.MiddleCenter);
-                Txt(new Rect(6 * u, H * 0.22f + 13 * u, W - 12 * u, 20 * u),
-                    "Прототип геймплея\nПеретаскивай фигуры на поле.\nТап по фигуре — поворот на 90°.",
-                    3.6f * u, st.text, TextAnchor.UpperCenter);
-                if (Btn(new Rect(W / 2 - 25 * u, H * 0.55f, 50 * u, 14 * u), "СТАРТ", 6 * u)) cmd = Cmd.Start;
+                Txt(new Rect(0, H * 0.16f, W, 12 * u), "ПЕНТАМИНО", 9 * u, st.text, TextAnchor.MiddleCenter);
+                Txt(new Rect(6 * u, H * 0.16f + 13 * u, W - 12 * u, 16 * u),
+                    "Перетаскивай фигуры на поле.\nТап / R / пробел — поворот на 90°.\nПенты: " + walletPents +
+                    "   Рекорд: " + bestScore +
+                    "\nоткрыто уровней: " + Mathf.Min(unlockedLevel, levels.Length) + "/" + levels.Length,
+                    3.4f * u, st.text, TextAnchor.UpperCenter);
+                if (Btn(new Rect(W / 2 - 25 * u, H * 0.48f, 50 * u, 12 * u), "ИГРАТЬ", 5.2f * u))
+                    cmd = Cmd.Start;
+                if (Btn(new Rect(W / 2 - 25 * u, H * 0.48f + 15 * u, 50 * u, 12 * u), "ОБУЧЕНИЕ", 5.2f * u))
+                    StartTraining();
+                if (Btn(new Rect(W / 2 - 25 * u, H * 0.48f + 30 * u, 50 * u, 12 * u), "ВЫХОД", 5.2f * u))
+                    ExitGame();
                 break;
 
             case State.Playing:
             case State.Feedback:
                 Txt(new Rect(2 * u, 0.8f * u, W * 0.55f, 5 * u),
-                    "Ур." + (levelIdx + 1) + "  задача " + (taskIdx + 1) + "/" + cfg.tasks,
+                    (trainingMode ? "ОБУЧЕНИЕ" : "Ур." + (levelIdx + 1) + "/" + levels.Length) +
+                    "  задача " + (taskIdx + 1) + "/" + (trainingMode ? 2 : cfg.tasks),
                     3.4f * u, st.text, TextAnchor.MiddleLeft);
                 Txt(new Rect(W * 0.45f, 0.8f * u, W * 0.55f - 2 * u, 5 * u),
-                    "Очки: " + score + "   Пенты: " + pents, 3.4f * u, st.text, TextAnchor.MiddleRight);
+                    "Очки: " + score + "   Пенты: " + walletPents, 3.4f * u, st.text, TextAnchor.MiddleRight);
                 if (pieces != null)
                     Txt(new Rect(2 * u, 6.5f * u, W * 0.3f, 7 * u), "Фигур: " + pieces.Count,
                         3.2f * u, st.text, TextAnchor.MiddleLeft);
                 Txt(new Rect(W * 0.3f, 6.2f * u, W * 0.4f, 8 * u), F(Mathf.Max(0f, timeLeft)) + " с",
                     6.5f * u, timeLeft < 8f ? red : st.text, TextAnchor.MiddleCenter);
                 if (state == State.Playing &&
-                    Btn(new Rect(W - 23 * u, 6.5f * u, 21 * u, 7 * u), "Сдаться", 3.4f * u)) cmd = Cmd.Skip;
+                    Btn(new Rect(W - 23 * u, 6.5f * u, 21 * u, 7 * u), "Сдаться", 3.4f * u))
+                    ReturnToMenu();
 
-                if (state == State.Playing && levelIdx == 0 && taskIdx < 2)
+                if (state == State.Playing && trainingMode && taskIdx < 2)
                 {
-                    string hint = taskIdx == 0 ? "Перетащи фигуру на поле" : "Тап по фигуре — поворот. Затем перетащи";
+                    string hint = taskIdx == 0
+                        ? "Обучение: перетащи фигуру на поле"
+                        : "Обучение: тап / R — поворот, затем перетащи";
                     Txt(new Rect(4 * u, H - 9 * u, W - 8 * u, 7 * u), hint, 3.4f * u, st.text, TextAnchor.MiddleCenter);
                 }
 
@@ -680,7 +789,7 @@ public class PentoGame : MonoBehaviour
                 Txt(new Rect(0, H * 0.25f, W, 12 * u), "Уровень " + (levelIdx + 1) + " пройден!",
                     7 * u, st.text, TextAnchor.MiddleCenter);
                 Txt(new Rect(4 * u, H * 0.25f + 14 * u, W - 8 * u, 20 * u),
-                    "Очки: " + score + "   Пенты: " + pents + "\nСреднее время на задачу: " + F(AvgTime(levelIdx + 1)) + " с",
+                    "Очки: " + score + "   Всего пентов: " + walletPents + "\nСреднее время на задачу: " + F(AvgTime(levelIdx + 1)) + " с",
                     3.8f * u, st.text, TextAnchor.UpperCenter);
                 if (Btn(new Rect(W / 2 - 25 * u, H * 0.55f, 50 * u, 14 * u), "ДАЛЬШЕ", 6 * u)) cmd = Cmd.NextLevel;
                 break;
@@ -688,7 +797,7 @@ public class PentoGame : MonoBehaviour
             case State.GameOver:
                 Txt(new Rect(0, H * 0.05f, W, 12 * u), "GAME OVER", 9 * u, st.text, TextAnchor.MiddleCenter);
                 var sb = new StringBuilder();
-                sb.AppendLine("Очки: " + score + "   Пенты: " + pents);
+                sb.AppendLine("Очки: " + score + "   Всего пентов: " + walletPents);
                 sb.AppendLine();
                 foreach (var l in log)
                     sb.AppendLine("Ур." + l.level + " з" + l.task + "   фигур " + l.pieces + "   " + F(l.time) + " с   " + ResultRu(l.result));
